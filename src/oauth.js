@@ -3,9 +3,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ACCESS_TTL = 60 * 60 * 1000;
+const REFRESH_TTL = 30 * 24 * 60 * 60 * 1000;
 const AUTH_TTL = 10 * 60 * 1000;
 const CODE_TTL = 60 * 1000;
-const SCOPES = new Set(['emoji:read', 'emoji:write']);
+const RESOURCE_SCOPES = ['emoji:read', 'emoji:write'];
+const SCOPES = new Set([...RESOURCE_SCOPES, 'offline_access']);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const random = (bytes = 32) => crypto.randomBytes(bytes).toString('base64url');
 const safeEqual = (a, b) => {
@@ -21,6 +23,30 @@ function validRedirect(value) {
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   return ((!loopback && url.protocol === 'https:') || (loopback && ['http:', 'https:'].includes(url.protocol))) &&
     !url.username && !url.password && !url.hash;
+}
+
+function authorizationServerMetadata(base) {
+  return {
+    issuer: base,
+    authorization_endpoint: base + '/oauth/authorize',
+    token_endpoint: base + '/oauth/token',
+    registration_endpoint: base + '/oauth/register',
+    client_id_metadata_document_supported: true,
+    authorization_response_iss_parameter_supported: true,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+    token_endpoint_auth_methods_supported: ['none'],
+    scopes_supported: [...RESOURCE_SCOPES, 'offline_access']
+  };
+}
+
+function authorizationRedirect(redirectUri, code, state, issuer) {
+  const redirect = new URL(redirectUri);
+  redirect.searchParams.set('code', code);
+  redirect.searchParams.set('state', state);
+  redirect.searchParams.set('iss', issuer);
+  return redirect.toString();
 }
 
 function createOAuth({ db, auth, telegram, domainSetup }) {
@@ -59,8 +85,19 @@ function createOAuth({ db, auth, telegram, domainSetup }) {
       created_at INTEGER NOT NULL,
       revoked_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+      token_hash TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      resource TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    );
     CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expiry ON oauth_transactions(expires_at);
     CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user ON oauth_access_tokens(user_id, revoked_at);
+    CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_user ON oauth_refresh_tokens(user_id, revoked_at);
   `);
 
   const columns = new Set(db.prepare('PRAGMA table_info(oauth_transactions)').all().map(column => column.name));
@@ -175,7 +212,9 @@ function createOAuth({ db, auth, telegram, domainSetup }) {
         redirects.some(uri => !validRedirect(uri))) {
       return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'Invalid redirect_uris' });
     }
-    if (body.grant_types && (body.grant_types.length !== 1 || body.grant_types[0] !== 'authorization_code')) {
+    const requestedGrants = body.grant_types || ['authorization_code', 'refresh_token'];
+    if (!Array.isArray(requestedGrants) || !requestedGrants.includes('authorization_code') ||
+        requestedGrants.some(grant => !['authorization_code', 'refresh_token'].includes(grant))) {
       return res.status(400).json({ error: 'invalid_client_metadata' });
     }
     if (body.response_types && (body.response_types.length !== 1 || body.response_types[0] !== 'code')) {
@@ -192,7 +231,7 @@ function createOAuth({ db, auth, telegram, domainSetup }) {
       client_id: clientId,
       client_name: name,
       redirect_uris: redirectUris,
-      grant_types: ['authorization_code'],
+      grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
       token_endpoint_auth_method: 'none'
     });
@@ -219,7 +258,7 @@ function createOAuth({ db, auth, telegram, domainSetup }) {
     const base = issuer();
     const resource = params.resource || base + '/mcp';
     if (resource !== base + '/mcp') return res.status(400).send('Запрошен неизвестный MCP resource.');
-    const scopes = String(params.scope || 'emoji:read emoji:write').split(/\s+/).filter(Boolean);
+    const scopes = String(params.scope || 'emoji:read emoji:write offline_access').split(/\s+/).filter(Boolean);
     if (!scopes.length || scopes.some(scope => !SCOPES.has(scope))) {
       return res.status(400).send('Запрошены неподдерживаемые разрешения.');
     }
@@ -303,18 +342,17 @@ const timer=setInterval(async()=>{try{
       }
     }
 
-    const redirect = new URL(row.redirect_uri);
-    redirect.searchParams.set('code', code);
-    redirect.searchParams.set('state', row.state);
-    return res.json({ status: 'approved', redirect: redirect.toString() });
+    return res.json({ status: 'approved', redirect: authorizationRedirect(row.redirect_uri, code, row.state, issuer()) });
   }
 
   function token(req, res) {
     const body = req.body || {};
-    if (body.grant_type !== 'authorization_code') return res.status(400).json({ error: 'unsupported_grant_type' });
-    if (typeof body.client_id !== 'string' || typeof body.resource !== 'string') return res.status(400).json({ error: 'invalid_request' });
+    if (typeof body.client_id !== 'string') return res.status(400).json({ error: 'invalid_request' });
     const client = clientById.get(body.client_id);
     if (!client) return res.status(400).json({ error: 'invalid_client' });
+    if (body.grant_type === 'refresh_token') return refresh(body, client, res);
+    if (body.grant_type !== 'authorization_code') return res.status(400).json({ error: 'unsupported_grant_type' });
+    if (typeof body.resource !== 'string') return res.status(400).json({ error: 'invalid_request' });
     const redirectUris = JSON.parse(client.redirect_uris);
     if (!redirectUris.includes(body.redirect_uri)) return res.status(400).json({ error: 'invalid_grant' });
     if (typeof body.code !== 'string' || typeof body.code_verifier !== 'string' ||
@@ -332,6 +370,7 @@ const timer=setInterval(async()=>{try{
     if (!safeEqual(challenge, row.code_challenge)) return res.status(400).json({ error: 'invalid_grant' });
 
     const accessToken = random(32);
+    const refreshToken = row.scope.split(/\s+/).includes('offline_access') ? random(32) : null;
     const now = Date.now();
     const expiresAt = now + ACCESS_TTL;
     const consume = db.transaction(() => {
@@ -344,6 +383,12 @@ const timer=setInterval(async()=>{try{
         (token_hash,client_id,user_id,scope,resource,expires_at,created_at)
         VALUES(?,?,?,?,?,?,?)`)
         .run(hash(accessToken), row.client_id, row.user_id, row.scope, row.resource, expiresAt, now);
+      if (refreshToken) {
+        db.prepare(`INSERT INTO oauth_refresh_tokens
+          (token_hash,client_id,user_id,scope,resource,expires_at,created_at)
+          VALUES(?,?,?,?,?,?,?)`)
+          .run(hash(refreshToken), row.client_id, row.user_id, row.scope, row.resource, now + REFRESH_TTL, now);
+      }
       return true;
     });
     if (!consume()) return res.status(400).json({ error: 'invalid_grant' });
@@ -351,6 +396,44 @@ const timer=setInterval(async()=>{try{
     res.setHeader('pragma', 'no-cache');
     return res.json({
       access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: Math.floor(ACCESS_TTL / 1000),
+      scope: row.scope,
+      ...(refreshToken ? { refresh_token: refreshToken } : {})
+    });
+  }
+
+  function refresh(body, client, res) {
+    if (typeof body.refresh_token !== 'string') return res.status(400).json({ error: 'invalid_grant' });
+    const row = db.prepare(`SELECT * FROM oauth_refresh_tokens
+      WHERE token_hash=? AND client_id=? AND revoked_at IS NULL`)
+      .get(hash(body.refresh_token), client.client_id);
+    if (!row || row.expires_at <= Date.now() || (body.resource && row.resource !== body.resource) ||
+        !auth.isAllowed(row.user_id)) return res.status(400).json({ error: 'invalid_grant' });
+
+    const accessToken = random(32);
+    const refreshToken = random(32);
+    const now = Date.now();
+    const rotate = db.transaction(() => {
+      const result = db.prepare(`UPDATE oauth_refresh_tokens SET revoked_at=?
+        WHERE token_hash=? AND revoked_at IS NULL`).run(now, hash(body.refresh_token));
+      if (result.changes !== 1) return false;
+      db.prepare(`INSERT INTO oauth_access_tokens
+        (token_hash,client_id,user_id,scope,resource,expires_at,created_at)
+        VALUES(?,?,?,?,?,?,?)`)
+        .run(hash(accessToken), row.client_id, row.user_id, row.scope, row.resource, now + ACCESS_TTL, now);
+      db.prepare(`INSERT INTO oauth_refresh_tokens
+        (token_hash,client_id,user_id,scope,resource,expires_at,created_at)
+        VALUES(?,?,?,?,?,?,?)`)
+        .run(hash(refreshToken), row.client_id, row.user_id, row.scope, row.resource, now + REFRESH_TTL, now);
+      return true;
+    });
+    if (!rotate()) return res.status(400).json({ error: 'invalid_grant' });
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('pragma', 'no-cache');
+    return res.json({
+      access_token: accessToken,
+      refresh_token: refreshToken,
       token_type: 'Bearer',
       expires_in: Math.floor(ACCESS_TTL / 1000),
       scope: row.scope
@@ -370,6 +453,8 @@ const timer=setInterval(async()=>{try{
     const now = Date.now();
     const revokeTokens = db.prepare('UPDATE oauth_access_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL')
       .run(now, String(userId)).changes;
+    db.prepare('UPDATE oauth_refresh_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL')
+      .run(now, String(userId));
     db.prepare("UPDATE oauth_transactions SET status='revoked' WHERE user_id=? AND status='approved'")
       .run(String(userId));
     return revokeTokens;
@@ -401,19 +486,7 @@ const timer=setInterval(async()=>{try{
   function metadata(req, res) {
     const base = issuer();
     res.setHeader('cache-control', 'public, max-age=300');
-    res.json({
-      issuer: base,
-      authorization_endpoint: base + '/oauth/authorize',
-      token_endpoint: base + '/oauth/token',
-      registration_endpoint: base + '/oauth/register',
-      client_id_metadata_document_supported: true,
-      authorization_response_iss_parameter_supported: false,
-      response_types_supported: ['code'],
-      grant_types_supported: ['authorization_code'],
-      code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none'],
-      scopes_supported: ['emoji:read', 'emoji:write']
-    });
+    res.json(authorizationServerMetadata(base));
   }
 
   function resourceMetadata(req, res) {
@@ -423,7 +496,7 @@ const timer=setInterval(async()=>{try{
       resource: base + '/mcp',
       authorization_servers: [base],
       bearer_methods_supported: ['header'],
-      scopes_supported: ['emoji:read', 'emoji:write']
+      scopes_supported: [...RESOURCE_SCOPES, 'offline_access']
     });
   }
 
@@ -451,9 +524,11 @@ const timer=setInterval(async()=>{try{
     db.prepare('DELETE FROM oauth_transactions WHERE expires_at<?').run(now - 24 * 60 * 60 * 1000);
     db.prepare('DELETE FROM oauth_access_tokens WHERE expires_at<? OR revoked_at<?')
       .run(now - 7 * 24 * 60 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
+    db.prepare('DELETE FROM oauth_refresh_tokens WHERE expires_at<? OR revoked_at<?')
+      .run(now - 7 * 24 * 60 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
   }
 
   return { mount, verify, revokeUser, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
 }
 
-module.exports = { createOAuth, validRedirect };
+module.exports = { createOAuth, validRedirect, authorizationServerMetadata, authorizationRedirect };

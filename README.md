@@ -78,13 +78,14 @@ https://ВАШ_ДОМЕН/mcp
 | `/start`, `/help` | Главное меню |
 | `/domain` | Настроить домен и HTTPS |
 | `/connect` | Показать MCP URL и инструкцию подключения |
+| `/connections` | Показать активные OAuth-подключения |
 | `/search сердце` | Поиск по каталогу |
 | `/add https://t.me/addemoji/PackName` | Добавить набор |
 | `/packs` | Список наборов |
 | `/use PackName` | Выбрать набор |
 | `/find сердце` | Поиск в выбранном наборе |
-| `/token` | Выдать legacy Bearer-ключ |
-| `/revoke` | Отозвать legacy-ключи и OAuth-доступы |
+| `/token` | С предупреждением выдать legacy Bearer-ключ для клиента без OAuth |
+| `/revoke` | После подтверждения отозвать legacy-ключи и все OAuth-доступы |
 | `/cancel` | Отменить ввод |
 
 ## Инструменты MCP

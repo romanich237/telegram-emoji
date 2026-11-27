@@ -1,6 +1,27 @@
 const { parseDomain } = require('./domain');
 const { searchEmojis } = require('./search');
 
+const SCOPE_LABELS = {
+  'emoji:read': 'поиск и просмотр эмодзи',
+  'emoji:write': 'добавление, описание и удаление наборов',
+  offline_access: 'сохранение подключения без повторного входа'
+};
+
+function describeScopes(value) {
+  return String(value || '').split(/\s+/).filter(Boolean)
+    .map(scope => SCOPE_LABELS[scope] || scope);
+}
+
+function formatConnectionList(connections) {
+  if (!connections.length) return 'Активных OAuth-подключений нет.';
+  const rows = connections.map((connection, index) => {
+    const name = connection.client_name || 'MCP-клиент';
+    const expires = new Date(connection.expires_at).toLocaleDateString('ru-RU', { timeZone: 'Europe/Moscow' });
+    return `${index + 1}. ${name} — доступ активен до ${expires}`;
+  });
+  return 'Активные подключения:\n\n' + rows.join('\n');
+}
+
 function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.error }) {
   let running = true;
   let offset = 0;
@@ -10,18 +31,19 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
   function menu(id) {
     const keyboard = [];
     if (!domainSetup.current()) keyboard.push(['Настроить домен']);
+    if (domainSetup.current()) keyboard.push(['Подключить ChatGPT', 'Мои подключения']);
     keyboard.push(['Добавить набор', 'Наборы']);
     if (hasEmojis.get()) keyboard.push(['Поиск']);
-    if (domainSetup.current()) keyboard.push(['Подключение MCP', 'Настроить домен']);
-    keyboard.push(pending.has(id) ? ['Отмена', 'Отозвать доступ'] : ['Отозвать доступ']);
+    if (domainSetup.current()) keyboard.push(['Настроить домен']);
+    if (pending.has(id)) keyboard.push(['Отмена']);
     return { keyboard, resize_keyboard: true, is_persistent: true };
   }
   const send = (chatId, text, options = {}) => telegram.call('sendMessage', {
     chat_id: chatId, text, link_preview_options: { is_disabled: true }, ...options
   });
   const aliases = new Map([
-    ['Наборы', '/packs'], ['Подключение MCP', '/connect'], ['Настроить домен', '/domain'],
-    ['Отозвать доступ', '/revoke'], ['Отмена', '/cancel']
+    ['Наборы', '/packs'], ['Подключить ChatGPT', '/connect'], ['Подключение MCP', '/connect'],
+    ['Мои подключения', '/connections'], ['Настроить домен', '/domain'], ['Отмена', '/cancel']
   ]);
 
   const escapeHtml = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -62,9 +84,10 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
     if (oauthStart) {
       const request = oauth.getPendingByNonce(oauthStart[1]);
       if (!request) return send(chatId, 'Запрос авторизации не найден или уже истёк. Вернитесь в ChatGPT и начните подключение заново.');
-      return send(chatId, 'Подключение MCP\n\nКлиент: ' + request.client_name + '\nРазрешения: ' + request.scope + '\n\nЕсли вы сами начали подключение, подтвердите его. Иначе отклоните запрос.', {
+      const permissions = describeScopes(request.scope).map(item => '• ' + item).join('\n');
+      return send(chatId, 'Подключение ChatGPT\n\nПриложение: ' + request.client_name + '\n\nЗапрашиваемые разрешения:\n' + permissions + '\n\nЗапрос действует 10 минут. Разрешайте его только если вы сами начали подключение в ChatGPT.', {
         reply_markup: { inline_keyboard: [[
-          { text: 'Разрешить', callback_data: 'oauth:approve:' + request.id },
+          { text: 'Разрешить подключение', callback_data: 'oauth:approve:' + request.id },
           { text: 'Отклонить', callback_data: 'oauth:deny:' + request.id }
         ]] }
       });
@@ -81,7 +104,7 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
         await send(chatId, 'Telegram Emoji MCP. Начнём с настройки HTTPS.');
         await askDomain(chatId, id);
       } else {
-        await send(chatId, 'Telegram Emoji MCP\nhttps://' + domain + '/mcp\n\nДобавляй наборы и подбирай эмодзи для своих проектов.', { reply_markup: menu(id) });
+        await send(chatId, 'Telegram Emoji\n\nДобавляй наборы, находи кастомные эмодзи и подключай каталог к ChatGPT через безопасную OAuth-авторизацию.', { reply_markup: menu(id) });
       }
       return;
     }
@@ -92,7 +115,18 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
     if (input === '/connect') {
       const domain = domainSetup.current();
       if (!domain) return askDomain(chatId, id);
-      await send(chatId, 'Адрес MCP-сервера:\nhttps://' + domain + '/mcp\n\nДобавь этот адрес в ChatGPT как удалённый MCP-сервер. При подключении откроется страница авторизации, а подтверждение придёт сюда, в Telegram. API-ключ вручную вводить не нужно.', { reply_markup: menu(id) });
+      await send(chatId, 'Подключение к ChatGPT\n\n1. Открой раздел Plugins в ChatGPT.\n2. Нажми «+» → Add custom MCP server.\n3. Укажи адрес:\nhttps://' + domain + '/mcp\n4. Выбери OAuth и CIMD, если ChatGPT предложит способ регистрации.\n5. Вернись сюда и подтверди запрос.\n6. После создания установи плагин и выбери его в новом чате.\n\nAPI-ключ и client secret вводить не нужно.', {
+        reply_markup: { inline_keyboard: [[{ text: 'Открыть Plugins в ChatGPT', url: 'https://chatgpt.com/plugins' }]] }
+      });
+      await send(chatId, 'Адрес сервера можно скопировать из сообщения выше.', { reply_markup: menu(id) });
+      return;
+    }
+    if (input === '/connections') {
+      pending.delete(id);
+      const connections = oauth.userConnections(id);
+      await send(chatId, formatConnectionList(connections) + '\n\nДля отключения всех клиентов используй /revoke.', {
+        reply_markup: menu(id)
+      });
       return;
     }
     const isSearch = input === 'Поиск' || /^\/(?:search|find)(?:\s|$)/.test(input)
@@ -138,15 +172,22 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
     if (input === '/token') {
       const domain = domainSetup.current();
       if (!domain) return askDomain(chatId, id);
-      pending.delete(id);
-      const { token } = auth.issue(id);
-      await send(chatId, ('https://' + domain + '/mcp\n\n') + 'Бессрочный ключ MCP:\n' + token + '\n\nПередавайте его как Authorization: Bearer <ключ>. Не пересылайте другим.');
+      await send(chatId, 'Legacy API-ключ нужен только клиентам без OAuth. Для ChatGPT используй кнопку «Подключить ChatGPT».\n\nКлюч бессрочный и даёт полный доступ к MCP, поэтому создавай его только при необходимости.', {
+        reply_markup: { inline_keyboard: [[
+          { text: 'Создать legacy-ключ', callback_data: 'legacy:issue' },
+          { text: 'Отмена', callback_data: 'legacy:cancel' }
+        ]] }
+      });
       return;
     }
     if (input === '/revoke') {
-      auth.revoke(id);
-      oauth.revokeUser(id);
-      await send(chatId, 'API-ключ и все OAuth-подключения отозваны.');
+      const connections = oauth.userConnections(id);
+      await send(chatId, formatConnectionList(connections) + '\n\nОтозвать все OAuth-подключения и legacy API-ключ?', {
+        reply_markup: { inline_keyboard: [[
+          { text: 'Отозвать всё', callback_data: 'access:revoke' },
+          { text: 'Отмена', callback_data: 'access:cancel' }
+        ]] }
+      });
       return;
     }
     if (input === '/packs') {
@@ -208,13 +249,47 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
 
   async function handleCallback(query) {
     if (!query?.from) return;
+    const id = String(query.from.id);
+    if (!auth.isAllowed(id) || query.message?.chat?.type !== 'private' || String(query.message.chat.id) !== id) {
+      return telegram.call('answerCallbackQuery', { callback_query_id: query.id, text: 'Нет доступа.', show_alert: true }).catch(onError);
+    }
+    const removeButtons = () => telegram.call('editMessageReplyMarkup', {
+      chat_id: query.message.chat.id,
+      message_id: query.message.message_id,
+      reply_markup: { inline_keyboard: [] }
+    }).catch(onError);
+    if (query.data === 'access:revoke') {
+      auth.revoke(id);
+      const revoked = oauth.revokeUser(id);
+      await telegram.call('answerCallbackQuery', { callback_query_id: query.id, text: 'Доступ отозван.' }).catch(onError);
+      await removeButtons();
+      await send(id, revoked ? 'Все OAuth-подключения и legacy API-ключ отозваны.' : 'Активных OAuth-подключений не было. Legacy API-ключ отозван.', { reply_markup: menu(id) }).catch(onError);
+      return;
+    }
+    if (query.data === 'legacy:issue') {
+      const domain = domainSetup.current();
+      if (!domain) return telegram.call('answerCallbackQuery', { callback_query_id: query.id, text: 'Сначала настройте домен.', show_alert: true }).catch(onError);
+      const { token } = auth.issue(id);
+      await telegram.call('answerCallbackQuery', { callback_query_id: query.id, text: 'Ключ создан.' }).catch(onError);
+      await removeButtons();
+      await send(id, 'https://' + domain + '/mcp\n\nLegacy Bearer-ключ:\n<code>' + token + '</code>\n\nНе пересылай его другим. Для отзыва используй /revoke.', { parse_mode: 'HTML', reply_markup: menu(id) }).catch(onError);
+      return;
+    }
+    if (query.data === 'access:cancel' || query.data === 'legacy:cancel') {
+      await telegram.call('answerCallbackQuery', { callback_query_id: query.id, text: 'Отменено.' }).catch(onError);
+      await removeButtons();
+      return;
+    }
     const result = oauth.handleBotCallback(query, String(query.from.id));
     await telegram.call('answerCallbackQuery', {
       callback_query_id: query.id,
       text: result.message,
       show_alert: !result.ok
     }).catch(onError);
-    if (result.ok) await send(query.from.id, result.message).catch(onError);
+    if (result.ok) {
+      await removeButtons();
+      await send(query.from.id, result.message + (query.data.startsWith('oauth:approve:') ? ' Вернитесь в ChatGPT — подключение завершится автоматически.' : ''), { reply_markup: menu(id) }).catch(onError);
+    }
   }
 
   async function poll() {
@@ -243,4 +318,4 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
   poll().catch(onError);
   return () => { running = false; };
 }
-module.exports = { startBot };
+module.exports = { startBot, describeScopes, formatConnectionList };

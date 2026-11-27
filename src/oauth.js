@@ -453,11 +453,26 @@ const timer=setInterval(async()=>{try{
     const now = Date.now();
     const revokeTokens = db.prepare('UPDATE oauth_access_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL')
       .run(now, String(userId)).changes;
-    db.prepare('UPDATE oauth_refresh_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL')
-      .run(now, String(userId));
+    const revokeRefreshTokens = db.prepare('UPDATE oauth_refresh_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL')
+      .run(now, String(userId)).changes;
     db.prepare("UPDATE oauth_transactions SET status='revoked' WHERE user_id=? AND status='approved'")
       .run(String(userId));
-    return revokeTokens;
+    return revokeTokens + revokeRefreshTokens;
+  }
+
+  function userConnections(userId) {
+    const now = Date.now();
+    return db.prepare(`SELECT c.client_name, active.client_id, MAX(active.expires_at) AS expires_at
+      FROM (
+        SELECT client_id, expires_at FROM oauth_access_tokens
+          WHERE user_id=? AND revoked_at IS NULL AND expires_at>?
+        UNION ALL
+        SELECT client_id, expires_at FROM oauth_refresh_tokens
+          WHERE user_id=? AND revoked_at IS NULL AND expires_at>?
+      ) active
+      LEFT JOIN oauth_clients c ON c.client_id=active.client_id
+      GROUP BY active.client_id, c.client_name
+      ORDER BY expires_at DESC`).all(String(userId), now, String(userId), now);
   }
 
   function getPendingByNonce(nonce) {
@@ -528,7 +543,7 @@ const timer=setInterval(async()=>{try{
       .run(now - 7 * 24 * 60 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
   }
 
-  return { mount, verify, revokeUser, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
+  return { mount, verify, revokeUser, userConnections, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
 }
 
 module.exports = { createOAuth, validRedirect, authorizationServerMetadata, authorizationRedirect };

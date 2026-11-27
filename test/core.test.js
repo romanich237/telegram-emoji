@@ -7,6 +7,7 @@ const express = require('express');
 const Database = require('better-sqlite3');
 const { searchEmojis } = require('../src/search');
 const { createOAuth, validRedirect, authorizationServerMetadata, authorizationRedirect } = require('../src/oauth');
+const { describeScopes, formatConnectionList } = require('../src/bot');
 
 test('search finds exact fallback emoji and description matches', () => {
   const rows = [
@@ -54,6 +55,19 @@ test('authorization response preserves callback query and includes state and iss
   assert.equal(redirect.searchParams.get('code'), 'code-value');
   assert.equal(redirect.searchParams.get('state'), 'state-value');
   assert.equal(redirect.searchParams.get('iss'), 'https://mcp.example');
+});
+
+test('bot presents OAuth permissions and active connections in human-readable form', () => {
+  assert.deepEqual(describeScopes('emoji:read emoji:write offline_access'), [
+    'поиск и просмотр эмодзи',
+    'добавление, описание и удаление наборов',
+    'сохранение подключения без повторного входа'
+  ]);
+  assert.match(formatConnectionList([]), /нет/);
+  assert.match(formatConnectionList([{
+    client_name: 'ChatGPT',
+    expires_at: Date.now() + 86400000
+  }]), /ChatGPT/);
 });
 
 test('OAuth code exchange issues and rotates a refresh token', async () => {
@@ -125,6 +139,7 @@ test('OAuth code exchange issues and rotates a refresh token', async () => {
     }).then(response => response.json());
     assert.ok(token.access_token);
     assert.ok(token.refresh_token);
+    assert.equal(oauth.userConnections('1').length, 1);
 
     const refreshed = await fetch(base + '/oauth/token', {
       method: 'POST',
@@ -139,6 +154,7 @@ test('OAuth code exchange issues and rotates a refresh token', async () => {
     assert.ok(refreshed.access_token);
     assert.ok(refreshed.refresh_token);
     assert.notEqual(refreshed.refresh_token, token.refresh_token);
+    assert.equal(oauth.userConnections('1').length, 1);
   } finally {
     await new Promise(resolve => server.close(resolve));
     db.close();

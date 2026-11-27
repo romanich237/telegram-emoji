@@ -9,9 +9,9 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-for command in node npm git nginx; do
+for command in node npm git nginx apt-get; do
   command -v "$command" >/dev/null 2>&1 || {
-    echo "Не найдена команда $command. Нужны Node.js 20+, npm, git, и nginx."
+    echo "Не найдена команда $command. Нужны Node.js 20+, npm, git и nginx."
     exit 1
   }
 done
@@ -22,8 +22,11 @@ if (( NODE_MAJOR < 20 )); then
   exit 1
 fi
 
+echo "Устанавливаем инструменты для сборки нативных модулей..."
+apt-get update
+apt-get install -y build-essential python3 make g++
+
 if ! command -v certbot >/dev/null 2>&1; then
-  apt-get update
   apt-get install -y certbot
 fi
 
@@ -51,7 +54,15 @@ else
   echo "Найдена существующая конфигурация — сохраняем её."
 fi
 
+echo "Устанавливаем npm-зависимости..."
 npm install --omit=dev --no-audit --no-fund
+
+echo "Собираем better-sqlite3 для текущей версии Node.js..."
+npm rebuild better-sqlite3 --build-from-source
+
+echo "Проверяем работу SQLite..."
+node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.prepare('SELECT 1').get(); db.close(); console.log('better-sqlite3 работает');"
+
 npm run check
 
 # Remove the legacy public HTTP proxy. The bot provisions the HTTPS vhost.
@@ -64,6 +75,7 @@ if [[ -f "$CONF" ]]; then
     exit 1
   fi
 fi
+
 pm2 delete telegram-emoji-updater >/dev/null 2>&1 || true
 pm2 startOrReload ecosystem.config.cjs --update-env
 pm2 save

@@ -7,7 +7,7 @@ const express = require('express');
 const Database = require('better-sqlite3');
 const { searchEmojis } = require('../src/search');
 const { createOAuth, validRedirect, authorizationServerMetadata, authorizationRedirect } = require('../src/oauth');
-const { describeScopes, formatConnectionList } = require('../src/bot');
+const { describeScopes, formatConnectionList, formatPackList } = require('../src/bot');
 
 test('search finds exact fallback emoji and description matches', () => {
   const rows = [
@@ -68,6 +68,8 @@ test('bot presents OAuth permissions and active connections in human-readable fo
     client_name: 'ChatGPT',
     expires_at: Date.now() + 86400000
   }]), /ChatGPT/);
+  assert.equal(formatPackList([{ title: 'Android & Icons', short_name: 'TgAndroidIcons', total_count: 515 }]),
+    '<a href="https://t.me/addemoji/TgAndroidIcons">Android &amp; Icons</a> (515)');
 });
 
 test('OAuth code exchange issues and rotates a refresh token', async () => {
@@ -140,6 +142,7 @@ test('OAuth code exchange issues and rotates a refresh token', async () => {
     assert.ok(token.access_token);
     assert.ok(token.refresh_token);
     assert.equal(oauth.userConnections('1').length, 1);
+    assert.equal(oauth.hasUserConnection('1'), true);
 
     const refreshed = await fetch(base + '/oauth/token', {
       method: 'POST',

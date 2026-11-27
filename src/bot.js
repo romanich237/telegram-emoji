@@ -22,6 +22,15 @@ function formatConnectionList(connections) {
   return 'Активные подключения:\n\n' + rows.join('\n');
 }
 
+function formatPackList(packs) {
+  if (!packs.length) return 'Наборов пока нет. Нажми «Добавить набор».';
+  return packs.map(pack => {
+    const title = String(pack.title).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const shortName = encodeURIComponent(pack.short_name);
+    return `<a href="https://t.me/addemoji/${shortName}">${title}</a> (${pack.total_count})`;
+  }).join('\n');
+}
+
 function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.error }) {
   let running = true;
   let offset = 0;
@@ -31,10 +40,11 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
   function menu(id) {
     const keyboard = [];
     if (!domainSetup.current()) keyboard.push(['Настроить домен']);
-    if (domainSetup.current()) keyboard.push(['Подключить ChatGPT', 'Мои подключения']);
+    if (domainSetup.current()) {
+      keyboard.push(oauth.hasUserConnection(id) ? ['Мои подключения'] : ['Подключить ChatGPT']);
+    }
     keyboard.push(['Добавить набор', 'Наборы']);
     if (hasEmojis.get()) keyboard.push(['Поиск']);
-    if (domainSetup.current()) keyboard.push(['Настроить домен']);
     if (pending.has(id)) keyboard.push(['Отмена']);
     return { keyboard, resize_keyboard: true, is_persistent: true };
   }
@@ -193,7 +203,7 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
     if (input === '/packs') {
       pending.delete(id);
       const packs = db.prepare('SELECT title,short_name,total_count FROM packs ORDER BY title').all();
-      await send(chatId, packs.length ? packs.slice(0, 20).map(p => p.title.slice(0, 90) + ' (' + p.short_name + '): ' + p.total_count).join('\n') : 'Наборов пока нет. Нажми «Добавить набор».', { reply_markup: menu(id) });
+      await send(chatId, formatPackList(packs.slice(0, 50)), { parse_mode: 'HTML', reply_markup: menu(id) });
       return;
     }
     if (input.startsWith('/add ')) {
@@ -318,4 +328,4 @@ function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.er
   poll().catch(onError);
   return () => { running = false; };
 }
-module.exports = { startBot, describeScopes, formatConnectionList };
+module.exports = { startBot, describeScopes, formatConnectionList, formatPackList };

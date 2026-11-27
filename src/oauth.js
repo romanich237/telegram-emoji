@@ -475,6 +475,18 @@ const timer=setInterval(async()=>{try{
       ORDER BY expires_at DESC`).all(String(userId), now, String(userId), now);
   }
 
+  function hasUserConnection(userId) {
+    const now = Date.now();
+    const activeToken = db.prepare(`SELECT 1 FROM oauth_access_tokens
+      WHERE user_id=? AND revoked_at IS NULL AND expires_at>? LIMIT 1`).get(String(userId), now);
+    if (activeToken) return true;
+    const activeRefresh = db.prepare(`SELECT 1 FROM oauth_refresh_tokens
+      WHERE user_id=? AND revoked_at IS NULL AND expires_at>? LIMIT 1`).get(String(userId), now);
+    if (activeRefresh) return true;
+    return Boolean(db.prepare(`SELECT 1 FROM oauth_transactions
+      WHERE user_id=? AND status IN ('approved','exchanged') LIMIT 1`).get(String(userId)));
+  }
+
   function getPendingByNonce(nonce) {
     if (typeof nonce !== 'string' || nonce.length < 20 || nonce.length > 100) return null;
     const row = db.prepare(`SELECT t.id,t.client_id,t.scope,t.expires_at,c.client_name
@@ -543,7 +555,7 @@ const timer=setInterval(async()=>{try{
       .run(now - 7 * 24 * 60 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
   }
 
-  return { mount, verify, revokeUser, userConnections, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
+  return { mount, verify, revokeUser, userConnections, hasUserConnection, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
 }
 
 module.exports = { createOAuth, validRedirect, authorizationServerMetadata, authorizationRedirect };

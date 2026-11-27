@@ -58,7 +58,7 @@ echo "Устанавливаем npm-зависимости..."
 npm install --omit=dev --no-audit --no-fund
 
 echo "Собираем better-sqlite3 для текущей версии Node.js..."
-npm rebuild better-sqlite3 --build-from-source
+npm_config_build_from_source=true npm rebuild better-sqlite3
 
 echo "Проверяем работу SQLite..."
 node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.prepare('SELECT 1').get(); db.close(); console.log('better-sqlite3 работает');"

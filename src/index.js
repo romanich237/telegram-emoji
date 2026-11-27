@@ -4,20 +4,23 @@ const { createDatabase } = require('./database');
 const { TelegramClient } = require('./telegram');
 const { createApp } = require('./server');
 const { setupAuth } = require('./auth');
+const { createOAuth } = require('./oauth');
 const { createDomainSetup } = require('./domain');
 const { startBot } = require('./bot');
 
 const db = createDatabase(config.database.path);
 const telegram = new TelegramClient(config.telegram.botToken);
-const auth = setupAuth(db,config.allowedUsers);
-const app = createApp({ db, telegram, config, auth });
+const auth = setupAuth(db, config.allowedUsers);
 const domainSetup = createDomainSetup(db, config.server.port);
-const stopBot = startBot({ telegram, db, auth, domainSetup });
+const oauth = createOAuth({ db, auth, telegram, domainSetup });
+const app = createApp({ db, telegram, config, auth, oauth });
+const stopBot = startBot({ telegram, db, auth, oauth, domainSetup });
 
 let stopUpdater = () => {};
 let shuttingDown = false;
 const server = app.listen(config.server.port,config.server.host,() => {
   if (process.env.pm_id !== undefined) stopUpdater = startUpdater(shutdown);
+  oauth.cleanup();
   console.log('Telegram Emoji MCP: http://' + config.server.host + ':' + config.server.port + '/mcp');
 });
 function shutdown() {

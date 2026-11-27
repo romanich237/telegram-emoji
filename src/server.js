@@ -146,20 +146,30 @@ function makeMcpServer({ db, telegram, config }) {
   return server;
 }
 
-function createApp({ db, telegram, config, auth }) {
+function createApp({ db, telegram, config, auth, oauth }) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
+  app.use(express.urlencoded({ extended: false, limit: '16kb' }));
+  oauth.mount(app);
 
-  function authorized(req) {
+  function accessContext(req) {
     const match = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(req.get('authorization') || '');
-    return Boolean(match && auth.verify(match[1]));
+    if (!match) return null;
+    if (auth.verify(match[1])) return { legacy: true, user_id: null, scopes: ['emoji:read', 'emoji:write'] };
+    return oauth.verify(match[1]);
+  }
+
+  function unauthorized(res) {
+    oauth.middlewareChallenge(res);
+    return res.status(401).json({ error: 'invalid_token', error_description: 'Provide a valid OAuth access token.' });
   }
 
   app.get('/health', (_req, res) => res.json({ ok: true, service: 'telegram-emoji', version: '1.0.0' }));
 
   app.get('/preview/:customEmojiId', async (req, res) => {
-    if (!authorized(req)) return res.sendStatus(401);
+    const context = accessContext(req);
+    if (!context || (!context.legacy && !context.scopes.includes('emoji:read'))) return unauthorized(res);
     try {
       const item = db.prepare('SELECT file_id FROM emojis WHERE custom_emoji_id=?').get(req.params.customEmojiId);
       if (!item) return res.status(404).json({ error: 'Emoji not found' });
@@ -174,8 +184,13 @@ function createApp({ db, telegram, config, auth }) {
   });
 
   app.post('/mcp', async (req, res) => {
-    if (!authorized(req)) {
-      return res.status(401).json({ error: 'Unauthorized' });
+    const context = accessContext(req);
+    if (!context || (!context.legacy && !context.scopes.includes('emoji:read'))) return unauthorized(res);
+    const requests = Array.isArray(req.body) ? req.body : [req.body];
+    const writeTools = new Set(['add_emoji_pack', 'annotate_emoji', 'remove_emoji_pack']);
+    const writeCall = requests.some(item => item?.method === 'tools/call' && writeTools.has(item?.params?.name));
+    if (writeCall && !context.legacy && !context.scopes.includes('emoji:write')) {
+      return res.status(403).json({ error: 'insufficient_scope', error_description: 'This operation requires emoji:write.' });
     }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     const mcp = makeMcpServer({ db, telegram, config });

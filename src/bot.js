@@ -1,7 +1,7 @@
 const { parseDomain } = require('./domain');
 const { searchEmojis } = require('./search');
 
-function startBot({ telegram, db, auth, domainSetup, onError = console.error }) {
+function startBot({ telegram, db, auth, oauth, domainSetup, onError = console.error }) {
   let running = true;
   let offset = 0;
   const selected = new Map();
@@ -13,15 +13,15 @@ function startBot({ telegram, db, auth, domainSetup, onError = console.error }) 
     keyboard.push(['Добавить набор', 'Наборы']);
     if (hasEmojis.get()) keyboard.push(['Поиск']);
     if (domainSetup.current()) keyboard.push(['Подключение MCP', 'Настроить домен']);
-    keyboard.push(pending.has(id) ? ['Отмена', 'Отозвать ключ'] : ['Отозвать ключ']);
+    keyboard.push(pending.has(id) ? ['Отмена', 'Отозвать доступ'] : ['Отозвать доступ']);
     return { keyboard, resize_keyboard: true, is_persistent: true };
   }
   const send = (chatId, text, options = {}) => telegram.call('sendMessage', {
     chat_id: chatId, text, link_preview_options: { is_disabled: true }, ...options
   });
   const aliases = new Map([
-    ['Наборы', '/packs'], ['Подключение MCP', '/token'], ['Настроить домен', '/domain'],
-    ['Отозвать ключ', '/revoke'], ['Отмена', '/cancel']
+    ['Наборы', '/packs'], ['Подключение MCP', '/connect'], ['Настроить домен', '/domain'],
+    ['Отозвать доступ', '/revoke'], ['Отмена', '/cancel']
   ]);
 
   const escapeHtml = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -58,6 +58,17 @@ function startBot({ telegram, db, auth, domainSetup, onError = console.error }) 
     const text = String(message.text || '').trim();
     let input = aliases.get(text) || text;
     if (!input) return;
+    const oauthStart = /^\/start\s+oauth_([A-Za-z0-9_-]{20,100})$/.exec(text);
+    if (oauthStart) {
+      const request = oauth.getPendingByNonce(oauthStart[1]);
+      if (!request) return send(chatId, 'Запрос авторизации не найден или уже истёк. Вернитесь в ChatGPT и начните подключение заново.');
+      return send(chatId, 'Подключение MCP\n\nКлиент: ' + request.client_name + '\nРазрешения: ' + request.scope + '\n\nЕсли вы сами начали подключение, подтвердите его. Иначе отклоните запрос.', {
+        reply_markup: { inline_keyboard: [[
+          { text: 'Разрешить', callback_data: 'oauth:approve:' + request.id },
+          { text: 'Отклонить', callback_data: 'oauth:deny:' + request.id }
+        ]] }
+      });
+    }
     if (input === '/cancel') {
       pending.delete(id);
       await send(chatId, 'Ввод отменён.', { reply_markup: menu(id) });
@@ -76,6 +87,12 @@ function startBot({ telegram, db, auth, domainSetup, onError = console.error }) 
     }
     if (input === '/domain') {
       await askDomain(chatId, id);
+      return;
+    }
+    if (input === '/connect') {
+      const domain = domainSetup.current();
+      if (!domain) return askDomain(chatId, id);
+      await send(chatId, 'Адрес MCP-сервера:\nhttps://' + domain + '/mcp\n\nДобавь этот адрес в ChatGPT как удалённый MCP-сервер. При подключении откроется страница авторизации, а подтверждение придёт сюда, в Telegram. API-ключ вручную вводить не нужно.', { reply_markup: menu(id) });
       return;
     }
     const isSearch = input === 'Поиск' || /^\/(?:search|find)(?:\s|$)/.test(input)
@@ -128,7 +145,8 @@ function startBot({ telegram, db, auth, domainSetup, onError = console.error }) 
     }
     if (input === '/revoke') {
       auth.revoke(id);
-      await send(chatId, 'Ключи доступа отозваны.');
+      oauth.revokeUser(id);
+      await send(chatId, 'API-ключ и все OAuth-подключения отозваны.');
       return;
     }
     if (input === '/packs') {
@@ -188,16 +206,30 @@ function startBot({ telegram, db, auth, domainSetup, onError = console.error }) 
     await send(chatId,'Неизвестная команда. Используйте /help');
   }
 
+  async function handleCallback(query) {
+    if (!query?.from) return;
+    const result = oauth.handleBotCallback(query, String(query.from.id));
+    await telegram.call('answerCallbackQuery', {
+      callback_query_id: query.id,
+      text: result.message,
+      show_alert: !result.ok
+    }).catch(onError);
+    if (result.ok) await send(query.from.id, result.message).catch(onError);
+  }
+
   async function poll() {
     while (running) {
       try {
-        const updates = await telegram.call('getUpdates',{ offset, timeout: 25, allowed_updates: ['message'] });
+        const updates = await telegram.call('getUpdates',{ offset, timeout: 25, allowed_updates: ['message', 'callback_query'] });
         for (const update of updates) {
           offset = update.update_id + 1;
-          try { await handle(update.message); }
-          catch (error) {
+          try {
+            if (update.message) await handle(update.message);
+            if (update.callback_query) await handleCallback(update.callback_query);
+          } catch (error) {
             onError(error);
-            if (update.message?.chat?.id) await send(update.message.chat.id,'Ошибка: ' + error.message).catch(onError);
+            const chatId = update.message?.chat?.id || update.callback_query?.from?.id;
+            if (chatId) await send(chatId,'Ошибка: ' + error.message).catch(onError);
           }
         }
       } catch (error) {

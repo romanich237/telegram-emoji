@@ -18,6 +18,10 @@ class TelegramClient {
     return data.result;
   }
 
+  async getMe() {
+    return this.call('getMe');
+  }
+
   async getStickerSet(shortName) {
     return this.call('getStickerSet', { name: shortName });
   }

@@ -1,12 +1,12 @@
 # Telegram Emoji MCP
 
-> MCP-сервер для поиска кастомных эмодзи внутри выбранных Telegram-наборов. Управление доступом — через Telegram-бота.
+MCP-сервер для поиска и управления Telegram Custom Emoji. Каталог хранится в SQLite, доступ подтверждается через Telegram-бота.
 
-**Node.js 20+** · **Telegram Bot API** · **MCP** · **SQLite** · **PM2** · **Nginx**
+**Node.js 20+** · **Telegram Bot API** · **MCP Streamable HTTP** · **OAuth 2.1** · **SQLite** · **PM2** · **Nginx**
 
 ## Установка
 
-Поддерживаются Ubuntu 22.04+ и Debian 12+. Нужны Node.js 20+, npm, git, Nginx. Certbot устанавливается автоматически.
+Поддерживаются Ubuntu 22.04+ и Debian 12+. Нужны Node.js 20+, npm, git и Nginx. Установщик ставит инструменты сборки нативных модулей, Certbot и PM2.
 
 ```bash
 git clone https://github.com/romanich237/telegram-emoji.git
@@ -14,69 +14,117 @@ cd telegram-emoji
 sudo bash install.sh
 ```
 
-Установщик запросит токен бота и разрешённые Telegram ID. Затем открой личный чат с ботом и отправь `/start`. Мастер попросит домен, проверит его A-запись и выпустит сертификат Let's Encrypt. Требуются прямой публичный IPv4, отсутствие AAAA у домена и открытые входящие порты 80 и 443. При ошибке можно повторить настройку кнопкой «Настроить домен». Certbot проверяет срок действия сертификатов по таймеру и перезагружает Nginx после продления.
-
-Для перехода с предыдущей версии один раз запусти `sudo bash install.sh` после обновления кода. Установщик отключит старый публичный HTTP-прокси. Новый адрес появится в боте после настройки домена.
+Установщик запросит токен бота и разрешённые Telegram ID. Затем открой личный чат с ботом и отправь `/start`. Мастер попросит домен, проверит A-запись и выпустит сертификат Let's Encrypt. Требуются публичный IPv4 и открытые входящие порты 80 и 443.
 
 ## Возможности
 
 - Добавление публичных Telegram Emoji Packs по ссылке.
-- Поиск эмодзи внутри выбранного набора.
-- Получение `custom_emoji_id` и превью.
-- Список наборов и удаление ненужных.
-- Авторизация по Telegram ID из списка разрешённых пользователей.
-- Бессрочные MCP-ключи, которые выдаёт бот.
-- Автообновление из публичной ветки `main`.
+- Поиск эмодзи по символам и сохранённым описаниям.
+- Получение `custom_emoji_id`, ссылки на набор и HTML для Telegram.
+- Просмотр и удаление наборов.
+- OAuth 2.1 Authorization Code + PKCE S256 для MCP-клиентов.
+- Подтверждение нового подключения в Telegram.
+- Отзыв OAuth-доступов и legacy API-ключей через бота.
+- Совместимость с legacy Bearer API-ключами на время перехода.
+
+## Подключение ChatGPT
+
+MCP endpoint:
+
+```text
+https://ВАШ_ДОМЕН/mcp
+```
+
+В ChatGPT добавь удалённый MCP-сервер с этим адресом и OAuth-аутентификацией. Сервер публикует Protected Resource Metadata и OAuth Authorization Server Metadata, поддерживает Client ID Metadata Documents (CIMD) для ChatGPT и Dynamic Client Registration (DCR) как fallback.
+
+При первом подключении:
+
+1. ChatGPT открывает страницу авторизации Telegram Emoji.
+2. На странице нажми «Продолжить в Telegram».
+3. В личном чате с ботом проверь имя клиента и список разрешений.
+4. Нажми «Разрешить» или «Отклонить».
+5. После подтверждения браузер автоматически вернётся в ChatGPT.
+
+Вставлять API-ключ вручную не требуется. OAuth access token выдаётся на ограниченное время и привязан к resource `https://ВАШ_ДОМЕН/mcp`. Для отзыва всех подключений отправь боту `/revoke`.
+
+## Подключение других MCP-клиентов
+
+Клиенты с поддержкой MCP OAuth используют тот же URL:
+
+```text
+https://ВАШ_ДОМЕН/mcp
+```
+
+Сервер поддерживает Authorization Code Grant, PKCE S256, CIMD для ChatGPT и DCR для совместимых клиентов. Для клиента, который не поддерживает OAuth, временно доступен legacy Bearer key через `/token`. Новый ключ можно отозвать через `/revoke`.
+
+## OAuth endpoints
+
+| Endpoint | Назначение |
+|---|---|
+| `/.well-known/oauth-protected-resource` | Protected Resource Metadata |
+| `/.well-known/oauth-protected-resource/mcp` | Metadata для MCP resource |
+| `/.well-known/oauth-authorization-server` | Authorization Server Metadata |
+| `/oauth/authorize` | Запуск авторизации |
+| `/oauth/token` | Обмен кода на access token |
+| `/oauth/register` | Dynamic Client Registration |
+| `/oauth/status/:id` | Ожидание подтверждения Telegram |
+
+Поддерживаемые scopes: `emoji:read` и `emoji:write`. Запись требует `emoji:write`; доступ к каталогу и поиску требует `emoji:read`.
 
 ## Команды бота
 
-Добавь публичный набор кнопкой «Добавить набор». Кнопка «Поиск» появляется, когда в каталоге есть эмодзи. Для поиска внутри одного набора сначала выбери его через `/use`. Ключ для подключения MCP бот выдаёт после настройки домена. Для импорта публичных наборов используется Telegram Bot API и токен бота.
-
 | Команда | Назначение |
 |---|---|
-| `/start`, `/help` | Главное меню или мастер первого запуска |
+| `/start`, `/help` | Главное меню |
 | `/domain` | Настроить домен и HTTPS |
-| `/search сердце` | Поиск по всему каталогу |
-| `/cancel` | Отменить ввод |
+| `/connect` | Показать MCP URL и инструкцию подключения |
+| `/search сердце` | Поиск по каталогу |
 | `/add https://t.me/addemoji/PackName` | Добавить набор |
 | `/packs` | Список наборов |
 | `/use PackName` | Выбрать набор |
-| `/find сердце` | Поиск внутри выбранного набора |
-| `/token` | Получить или перевыпустить бессрочный MCP-ключ |
-| `/revoke` | Отозвать свои ключи |
+| `/find сердце` | Поиск в выбранном наборе |
+| `/token` | Выдать legacy Bearer-ключ |
+| `/revoke` | Отозвать legacy-ключи и OAuth-доступы |
+| `/cancel` | Отменить ввод |
 
-## Подключение MCP
+## Инструменты MCP
 
-Получите ключ командой `/token` в личном чате с ботом. Укажите его в MCP-клиенте как заголовок:
+- `search_emojis`
+- `add_emoji_pack`
+- `list_emoji_packs`
+- `list_pack_emojis`
+- `search_pack_emojis`
+- `annotate_emoji`
+- `remove_emoji_pack`
 
-```
-Authorization: Bearer <ключ>
-```
+## Обслуживание
 
-Адрес HTTPS и ключ можно получить кнопкой «Подключение MCP».
-
-Для подключения из других проектов используйте Streamable HTTP по `https://ВАШ_ДОМЕН/mcp`. Вызовите `search_emojis` с параметрами `{"query":"сердце","limit":5}`. Ответ содержит `custom_emoji_id`, ссылку на набор, формат, защищённый путь превью и готовый HTML для отправки с `parse_mode: HTML`. Превью запрашивается с тем же Bearer-ключом. Ключ действует до `/revoke`, повторного `/token` или удаления Telegram ID из списка доступа. При обновлении действующие ключи становятся бессрочными, а для истёкших нужно запросить новый.
-
-Инструменты: `search_emojis`, `add_emoji_pack`, `list_emoji_packs`, `list_pack_emojis`, `search_pack_emojis`, `annotate_emoji`, `remove_emoji_pack`.
-
-## Обновления и обслуживание
-
-Основной процесс `telegram-emoji` под PM2 проверяет `origin/main` раз в минуту. При fast-forward обновлении и чистой рабочей копии он устанавливает зависимости, проверяет синтаксис и завершается. PM2 запускает его снова с обновлённым кодом.
-
-При переходе со старой версии один раз выполни в папке проекта:
+Основной процесс работает под PM2 с именем `telegram-emoji`. Автообновление проверяет `origin/main`.
 
 ```bash
-sudo pm2 delete telegram-emoji-updater
-git pull --ff-only origin main && sudo pm2 restart telegram-emoji && sudo pm2 save
-```
-
-```bash
+cd /root/telegram-emoji
+git pull --ff-only origin main
+sudo bash install.sh
 pm2 status
-pm2 logs telegram-emoji
+pm2 logs telegram-emoji --lines 100
 ```
+
+Проверка OAuth metadata:
+
+```bash
+curl -fsS https://ВАШ_ДОМЕН/.well-known/oauth-protected-resource
+curl -fsS https://ВАШ_ДОМЕН/.well-known/oauth-authorization-server
+```
+
+Проверка локального сервиса:
+
+```bash
+curl -fsS http://127.0.0.1:3210/health
+npm run check
+```
+
+Конфигурация бота и база SQLite хранятся локально на сервере. `config.json` и каталог `data/` не публикуются в GitHub.
 
 ## Ограничения
 
-Telegram Bot API не предоставляет готовые текстовые описания изображений кастомных эмодзи. Поиск по смыслу работает по сохранённым описаниям; визуальный ИИ-поиск можно добавить отдельно.
-
-Конфигурация и база SQLite хранятся локально на сервере. Файл `config.json` не публикуется в GitHub.
+Telegram Bot API не предоставляет готовые текстовые описания изображений кастомных эмодзи. Поиск по смыслу использует сохранённые описания, fallback-символы и названия наборов. Визуальный ИИ-поиск можно добавить отдельно.

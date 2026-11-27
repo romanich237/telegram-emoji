@@ -3,9 +3,11 @@ const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
 const { z } = require('zod');
 const { searchEmojis } = require('./search');
+const { pipeline } = require('node:stream/promises');
+const packageInfo = require('../package.json');
 
 function makeMcpServer({ db, telegram, config }) {
-  const server = new McpServer({ name: 'telegram-emoji', version: '1.0.0' });
+  const server = new McpServer({ name: 'telegram-emoji', version: packageInfo.version });
 
   server.tool(
     'add_emoji_pack',
@@ -149,7 +151,14 @@ function makeMcpServer({ db, telegram, config }) {
 function createApp({ db, telegram, config, auth, oauth }) {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  app.set('trust proxy', 'loopback');
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    next();
+  });
+  app.use(express.json({ limit: '64kb' }));
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
   oauth.mount(app);
 
@@ -165,7 +174,7 @@ function createApp({ db, telegram, config, auth, oauth }) {
     return res.status(401).json({ error: 'invalid_token', error_description: 'Provide a valid OAuth access token.' });
   }
 
-  app.get('/health', (_req, res) => res.json({ ok: true, service: 'telegram-emoji', version: '1.0.0' }));
+  app.get('/health', (_req, res) => res.setHeader('cache-control', 'no-store').json({ ok: true, service: 'telegram-emoji', version: packageInfo.version }));
 
   app.get('/preview/:customEmojiId', async (req, res) => {
     const context = accessContext(req);
@@ -175,11 +184,12 @@ function createApp({ db, telegram, config, auth, oauth }) {
       if (!item) return res.status(404).json({ error: 'Emoji not found' });
       const file = await telegram.downloadFile(item.file_id);
       res.setHeader('content-type', file.headers.get('content-type') || 'application/octet-stream');
-      res.setHeader('cache-control', 'public, max-age=3600');
-      const { Readable } = require('node:stream');
-      Readable.fromWeb(file.body).pipe(res);
+      res.setHeader('cache-control', 'private, no-store');
+      await pipeline(file.body, res);
     } catch (error) {
-      res.status(502).json({ error: error.message });
+      console.error('Emoji preview error:', error.message);
+      if (!res.headersSent) res.status(502).json({ error: 'preview_unavailable' });
+      else res.destroy(error);
     }
   });
 
@@ -190,6 +200,7 @@ function createApp({ db, telegram, config, auth, oauth }) {
     const writeTools = new Set(['add_emoji_pack', 'annotate_emoji', 'remove_emoji_pack']);
     const writeCall = requests.some(item => item?.method === 'tools/call' && writeTools.has(item?.params?.name));
     if (writeCall && !context.legacy && !context.scopes.includes('emoji:write')) {
+      res.setHeader('WWW-Authenticate', 'Bearer error="insufficient_scope", scope="emoji:write"');
       return res.status(403).json({ error: 'insufficient_scope', error_description: 'This operation requires emoji:write.' });
     }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -199,7 +210,8 @@ function createApp({ db, telegram, config, auth, oauth }) {
       await mcp.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
-      if (!res.headersSent) res.status(500).json({ error: error.message });
+      console.error('MCP request error:', error.message);
+      if (!res.headersSent) res.status(500).json({ error: 'internal_error' });
     }
   });
 

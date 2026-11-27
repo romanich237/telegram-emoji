@@ -1,15 +1,16 @@
 {
   "name": "telegram-emoji-mcp",
-  "version": "1.1.0",
-  "description": "Telegram emoji MCP with bot-based authorization",
+  "version": "1.2.0",
+  "description": "Search and manage Telegram Custom Emoji packs through MCP",
   "main": "src/index.js",
   "type": "commonjs",
   "engines": {
-    "node": ">=20"
+    "node": ">=22 <23"
   },
   "scripts": {
     "start": "node src/index.js",
-    "check": "node --check src/index.js && node --check src/server.js && node --check src/telegram.js && node --check src/database.js && node --check src/search.js && node --check src/auth.js && node --check src/bot.js && node --check src/updater.js && node --check src/config.js && node --check src/domain.js && node --check src/oauth.js"
+    "check": "node --check src/index.js && node --check src/server.js && node --check src/telegram.js && node --check src/database.js && node --check src/search.js && node --check src/auth.js && node --check src/bot.js && node --check src/updater.js && node --check src/config.js && node --check src/domain.js && node --check src/oauth.js && node --check test/core.test.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

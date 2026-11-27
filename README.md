@@ -2,11 +2,11 @@
 
 MCP-сервер для поиска и управления Telegram Custom Emoji. Каталог хранится в SQLite, доступ подтверждается через Telegram-бота.
 
-**Node.js 20+** · **Telegram Bot API** · **MCP Streamable HTTP** · **OAuth 2.1** · **SQLite** · **PM2** · **Nginx**
+**Node.js 22.x** · **Telegram Bot API** · **MCP Streamable HTTP** · **OAuth 2.1** · **SQLite** · **PM2** · **Nginx**
 
 ## Установка
 
-Поддерживаются Ubuntu 22.04+ и Debian 12+. Нужны Node.js 20+, npm, git и Nginx. Установщик ставит инструменты сборки нативных модулей, Certbot и PM2.
+Поддерживаются Ubuntu 22.04+ и Debian 12+. Нужны Node.js 22.x, npm, git и Nginx. Для `better-sqlite3` установщик использует ту же версию Node.js, что и работающий процесс PM2. Установщик ставит инструменты сборки нативных модулей, Certbot и PM2.
 
 ```bash
 git clone https://github.com/romanich237/telegram-emoji.git
@@ -99,7 +99,7 @@ https://ВАШ_ДОМЕН/mcp
 
 ## Обслуживание
 
-Основной процесс работает под PM2 с именем `telegram-emoji`. Автообновление проверяет `origin/main`.
+Основной процесс работает под PM2 с именем `telegram-emoji`. Автообновление проверяет `origin/main`, устанавливает зависимости под ABI работающего Node.js и откатывает исходники, если установка или проверка завершается ошибкой.
 
 ```bash
 cd /root/telegram-emoji
@@ -123,8 +123,8 @@ curl -fsS http://127.0.0.1:3210/health
 npm run check
 ```
 
-Конфигурация бота и база SQLite хранятся локально на сервере. `config.json` и каталог `data/` не публикуются в GitHub.
+Конфигурация бота, SQLite и OAuth server secret хранятся локально на сервере. `config.json` и каталог `data/` исключены из Git. Не добавляйте токены Telegram, OAuth-коды, access tokens и резервные копии базы в публичный репозиторий.
 
-## Ограничения
+## Безопасность\n\n- MCP endpoint требует Bearer-токен; права чтения и записи проверяются отдельно.\n- OAuth использует Authorization Code + PKCE S256. Authorization code хранится в виде хеша и зашифрованной копии для безопасного повторного перенаправления при сетевом сбое.\n- OAuth endpoints ограничены по частоте запросов.\n- SQLite и OAuth server secret создаются с ограниченными правами доступа.\n- Legacy `/token` оставлен для обратной совместимости; не публикуйте его значение.\n\n## Ограничения
 
 Telegram Bot API не предоставляет готовые текстовые описания изображений кастомных эмодзи. Поиск по смыслу использует сохранённые описания, fallback-символы и названия наборов. Визуальный ИИ-поиск можно добавить отдельно.

@@ -16,11 +16,21 @@ for command in node npm git nginx apt-get; do
   }
 done
 
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if (( NODE_MAJOR < 20 )); then
-  echo "Требуется Node.js 20 или новее."
+PM2_PID="$(pm2 pid telegram-emoji 2>/dev/null | head -n 1 || true)"
+if [[ -n "$PM2_PID" && "$PM2_PID" != "0" && -e "/proc/$PM2_PID/exe" ]]; then
+  NODE_BIN="$(readlink -f "/proc/$PM2_PID/exe")"
+else
+  NODE_BIN="$(readlink -f "$(command -v node)")"
+fi
+NODE_DIR="$(dirname "$NODE_BIN")"
+export PATH="$NODE_DIR:/usr/bin:/bin:$PATH"
+NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
+if [[ "$NODE_MAJOR" != "22" ]]; then
+  echo "Для сборки better-sqlite3 требуется Node.js 22.x. Обнаружено: $("$NODE_BIN" -v)"
   exit 1
 fi
+export TELEGRAM_EMOJI_NODE="$NODE_BIN"
+echo "Используем Node.js: $NODE_BIN ($("$NODE_BIN" -v), ABI $("$NODE_BIN" -p 'process.versions.modules'))"
 
 echo "Устанавливаем инструменты для сборки нативных модулей..."
 apt-get update
@@ -41,7 +51,7 @@ if [[ ! -f config.json ]]; then
   echo
   read -r -p "Разрешённые Telegram ID (через запятую): " USER_IDS
   export BOT_TOKEN USER_IDS
-  node <<'NODE'
+  "$NODE_BIN" <<'NODE'
 const fs = require('node:fs');
 const token = (process.env.BOT_TOKEN || '').trim();
 const ids = (process.env.USER_IDS || '').split(',').map(value => value.trim()).filter(Boolean);
@@ -55,7 +65,7 @@ else
 fi
 
 echo "Устанавливаем npm-зависимости..."
-npm install --omit=dev --no-audit --no-fund
+npm install --omit=dev --no-audit --no-fund --package-lock=false
 
 echo "Разрешаем установочный скрипт better-sqlite3..."
 npm install-scripts approve better-sqlite3
@@ -64,7 +74,7 @@ echo "Собираем better-sqlite3 для текущей версии Node.js
 npm_config_build_from_source=true npm rebuild better-sqlite3 --foreground-scripts
 
 echo "Проверяем работу SQLite..."
-node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.prepare('SELECT 1').get(); db.close(); console.log('better-sqlite3 работает');"
+"$NODE_BIN" -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.prepare('SELECT 1').get(); db.close(); console.log('better-sqlite3 работает');"
 
 npm run check
 

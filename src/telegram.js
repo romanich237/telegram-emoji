@@ -9,11 +9,20 @@ class TelegramClient {
     const response = await fetch(`${API}/bot${this.token}/${method}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(method === 'getUpdates' ? 35000 : 20000)
     });
-    const data = await response.json();
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      throw new Error('Telegram API вернул некорректный ответ.');
+    }
     if (!response.ok || !data.ok) {
-      throw new Error(data.description || `Telegram API error: ${response.status}`);
+      const error = new Error(data.description || `Telegram API error: ${response.status}`);
+      error.code = data.error_code || response.status;
+      error.retryAfter = data.parameters?.retry_after || null;
+      throw error;
     }
     return data.result;
   }
@@ -33,7 +42,7 @@ class TelegramClient {
 
   async downloadFile(fileId) {
     const url = await this.getFileUrl(fileId);
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error('Не удалось загрузить превью эмодзи');
     return response;
   }

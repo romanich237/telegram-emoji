@@ -4,8 +4,11 @@ const Database = require('better-sqlite3');
 
 function createDatabase(filename) {
   const fullPath = path.resolve(process.cwd(), filename);
-  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  const directory = path.dirname(fullPath);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  fs.chmodSync(directory, 0o700);
   const db = new Database(fullPath);
+  try { fs.chmodSync(fullPath, 0o600); } catch {}
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(`

@@ -1,4 +1,6 @@
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const ACCESS_TTL = 60 * 60 * 1000;
 const AUTH_TTL = 10 * 60 * 1000;
@@ -44,6 +46,7 @@ function createOAuth({ db, auth, telegram, domainSetup }) {
       expires_at INTEGER NOT NULL,
       code_hash TEXT,
       code_expires_at INTEGER,
+      code_ciphertext TEXT,
       delivered_at INTEGER
     );
     CREATE TABLE IF NOT EXISTS oauth_access_tokens (
@@ -59,6 +62,61 @@ function createOAuth({ db, auth, telegram, domainSetup }) {
     CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expiry ON oauth_transactions(expires_at);
     CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user ON oauth_access_tokens(user_id, revoked_at);
   `);
+
+  const columns = new Set(db.prepare('PRAGMA table_info(oauth_transactions)').all().map(column => column.name));
+  if (!columns.has('code_ciphertext')) db.exec('ALTER TABLE oauth_transactions ADD COLUMN code_ciphertext TEXT');
+
+  const dataDirectory = path.resolve(process.cwd(), 'data');
+  fs.mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(path.join(dataDirectory, 'oauth-secret'), crypto.randomBytes(32), { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  const secretPath = path.join(dataDirectory, 'oauth-secret');
+  fs.chmodSync(secretPath, 0o600);
+  const encryptionKey = fs.readFileSync(secretPath);
+  if (encryptionKey.length !== 32) throw new Error('Некорректный OAuth server secret.');
+
+  function encryptCode(code) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey, iv);
+    const encrypted = Buffer.concat([cipher.update(code, 'utf8'), cipher.final()]);
+    return [iv, cipher.getAuthTag(), encrypted].map(value => value.toString('base64url')).join('.');
+  }
+
+  function decryptCode(value) {
+    const parts = String(value).split('.');
+    if (parts.length !== 3) throw new Error('Некорректный authorization code.');
+    const [iv, tag, encrypted] = parts.map(part => Buffer.from(part, 'base64url'));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  }
+
+  function rateLimit({ windowMs, max }) {
+    const buckets = new Map();
+    return (req, res, next) => {
+      const now = Date.now();
+      const key = req.ip || req.socket.remoteAddress || 'unknown';
+      let bucket = buckets.get(key);
+      if (!bucket || bucket.resetAt <= now) {
+        bucket = { count: 0, resetAt: now + windowMs };
+        buckets.set(key, bucket);
+      }
+      bucket.count += 1;
+      if (buckets.size > 5000) {
+        for (const [address, value] of buckets) if (value.resetAt <= now) buckets.delete(address);
+      }
+      res.setHeader('RateLimit-Limit', String(max));
+      res.setHeader('RateLimit-Remaining', String(Math.max(0, max - bucket.count)));
+      if (bucket.count > max) {
+        res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+        return res.status(429).json({ error: 'rate_limit_exceeded' });
+      }
+      next();
+    };
+  }
 
   let botInfoPromise;
   const issuer = () => {
@@ -216,19 +274,34 @@ const timer=setInterval(async()=>{try{
   }
 
   function status(req, res) {
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('pragma', 'no-cache');
+    res.setHeader('referrer-policy', 'no-referrer');
     const row = db.prepare('SELECT * FROM oauth_transactions WHERE id=?').get(req.params.id);
     if (!row) return res.status(404).json({ error: 'not_found' });
     if (row.expires_at < Date.now()) return res.json({ status: 'expired' });
     if (row.status === 'denied' || row.status === 'revoked') return res.json({ status: 'denied' });
+    if (row.status === 'exchanged') return res.json({ status: 'completed' });
     if (row.status !== 'approved') return res.json({ status: 'pending' });
-    if (row.delivered_at) return res.json({ status: 'completed' });
 
-    const code = random(32);
     const now = Date.now();
-    const result = db.prepare(`UPDATE oauth_transactions SET code_hash=?,code_expires_at=?,delivered_at=?
-      WHERE id=? AND status='approved' AND delivered_at IS NULL`)
-      .run(hash(code), now + CODE_TTL, now, row.id);
-    if (!result.changes) return res.json({ status: 'completed' });
+    let code;
+    if (row.code_hash && row.code_ciphertext && row.code_expires_at > now) {
+      code = decryptCode(row.code_ciphertext);
+    } else {
+      code = random(32);
+      const result = db.prepare(`UPDATE oauth_transactions
+        SET code_hash=?,code_ciphertext=?,code_expires_at=?,delivered_at=?
+        WHERE id=? AND status='approved' AND (code_hash IS NULL OR code_expires_at<=?)`)
+        .run(hash(code), encryptCode(code), now + CODE_TTL, now, row.id, now);
+      if (!result.changes) {
+        const latest = db.prepare('SELECT * FROM oauth_transactions WHERE id=?').get(row.id);
+        if (!latest || latest.status !== 'approved' || !latest.code_ciphertext) {
+          return res.json({ status: latest?.status === 'exchanged' ? 'completed' : 'pending' });
+        }
+        code = decryptCode(latest.code_ciphertext);
+      }
+    }
 
     const redirect = new URL(row.redirect_uri);
     redirect.searchParams.set('code', code);
@@ -258,19 +331,22 @@ const timer=setInterval(async()=>{try{
     const challenge = crypto.createHash('sha256').update(body.code_verifier).digest('base64url');
     if (!safeEqual(challenge, row.code_challenge)) return res.status(400).json({ error: 'invalid_grant' });
 
+    const accessToken = random(32);
+    const now = Date.now();
+    const expiresAt = now + ACCESS_TTL;
     const consume = db.transaction(() => {
-      const result = db.prepare('UPDATE oauth_transactions SET status=?,code_hash=NULL WHERE id=? AND status=? AND code_hash=?')
-        .run('exchanged', row.id, 'approved', hash(body.code));
-      return result.changes === 1;
+      const result = db.prepare(`UPDATE oauth_transactions
+        SET status='exchanged',code_hash=NULL,code_ciphertext=NULL
+        WHERE id=? AND status='approved' AND code_hash=?`)
+        .run(row.id, hash(body.code));
+      if (result.changes !== 1) return false;
+      db.prepare(`INSERT INTO oauth_access_tokens
+        (token_hash,client_id,user_id,scope,resource,expires_at,created_at)
+        VALUES(?,?,?,?,?,?,?)`)
+        .run(hash(accessToken), row.client_id, row.user_id, row.scope, row.resource, expiresAt, now);
+      return true;
     });
     if (!consume()) return res.status(400).json({ error: 'invalid_grant' });
-
-    const accessToken = random(32);
-    const expiresAt = Date.now() + ACCESS_TTL;
-    db.prepare(`INSERT INTO oauth_access_tokens
-      (token_hash,client_id,user_id,scope,resource,expires_at,created_at)
-      VALUES(?,?,?,?,?,?,?)`)
-      .run(hash(accessToken), row.client_id, row.user_id, row.scope, row.resource, expiresAt, Date.now());
     res.setHeader('cache-control', 'no-store');
     res.setHeader('pragma', 'no-cache');
     return res.json({
@@ -361,13 +437,13 @@ const timer=setInterval(async()=>{try{
     app.get('/.well-known/oauth-authorization-server', metadata);
     app.get('/.well-known/oauth-protected-resource/mcp', resourceMetadata);
     app.get('/.well-known/oauth-protected-resource', resourceMetadata);
-    app.post('/oauth/register', register);
-    app.get('/oauth/authorize', (req, res) => authorize(req, res).catch(error => {
+    app.post('/oauth/register', rateLimit({ windowMs: 60000, max: 20 }), register);
+    app.get('/oauth/authorize', rateLimit({ windowMs: 60000, max: 30 }), (req, res) => authorize(req, res).catch(error => {
       console.error('OAuth authorize error:', error.message);
       if (!res.headersSent) res.status(500).send('Не удалось начать авторизацию.');
     }));
-    app.get('/oauth/status/:id', status);
-    app.post('/oauth/token', token);
+    app.get('/oauth/status/:id', rateLimit({ windowMs: 60000, max: 90 }), status);
+    app.post('/oauth/token', rateLimit({ windowMs: 60000, max: 30 }), token);
   }
 
   function cleanup() {
@@ -380,4 +456,4 @@ const timer=setInterval(async()=>{try{
   return { mount, verify, revokeUser, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
 }
 
-module.exports = { createOAuth };
+module.exports = { createOAuth, validRedirect };

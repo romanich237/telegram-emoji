@@ -46,6 +46,10 @@ function nginxConfig(domain, port, certificate) {
     '    location / {',
     '        proxy_pass http://127.0.0.1:' + port + ';',
     '        proxy_http_version 1.1;',
+    '        proxy_set_header Host $host;',
+    '        proxy_set_header X-Real-IP $remote_addr;',
+    '        proxy_set_header X-Forwarded-For $remote_addr;',
+    '        proxy_set_header X-Forwarded-Proto $scheme;',
     '        proxy_read_timeout 120s;',
     '        proxy_buffering off;',
     '    }'
@@ -104,7 +108,7 @@ function createDomainSetup(db, port) {
       const certName = 'telegram-emoji-' + domain;
       const certificate = '/etc/letsencrypt/live/' + certName;
       try {
-        await writeConfig(current() === domain && previous ? previous : nginxConfig(domain, port));
+        await writeConfig(nginxConfig(domain, port));
         await reload(domain);
         await run('certbot', [
           'certonly', '--webroot', '-w', webroot, '--cert-name', certName, '-d', domain,

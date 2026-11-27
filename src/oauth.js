@@ -377,7 +377,7 @@ const timer=setInterval(async()=>{try{
       .run(now - 7 * 24 * 60 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
   }
 
-  return { mount, verify, revokeUser, getPendingByNonce, handleBotCallback, cleanup, issuer };
+  return { mount, verify, revokeUser, getPendingByNonce, handleBotCallback, cleanup, issuer, middlewareChallenge };
 }
 
 module.exports = { createOAuth };
